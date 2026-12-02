@@ -12,6 +12,9 @@ const MINUTES_BEFORE = 60 // hallen sperres 1 time før kampstart
 const MINUTES_AFTER = 15 // … og til 15 min etter kampslutt
 const DEFAULT_MATCH_MINUTES = 65
 
+// Kaféen sperres også når det er kamp i en av hallene (samme tidsrom som hallen)
+const CAFE_ROOM_ID = 'room-kafeen'
+
 export const SYSTEM_USER_EMAIL = 'banedagbok@system.invalid'
 const EXTERNAL_PREFIX = 'hbno:'
 
@@ -104,13 +107,42 @@ export async function syncBanedagbok(): Promise<SyncResult> {
   const result: SyncResult = { fetched: matches.length, upserted: 0, removed: 0, skipped: 0, conflicts: [] }
   const seen = new Set<string>()
 
+  // Legger inn / oppdaterer én sperre og noterer eventuell kollisjon med vanlige bookinger
+  async function upsertBlock(roomId: string, roomName: string, externalId: string, startTime: Date, endTime: Date, notes: string, label: string) {
+    seen.add(externalId)
+    const conflict = await prisma.booking.findFirst({
+      where: {
+        roomId,
+        startTime: { lt: endTime },
+        endTime: { gt: startTime },
+        OR: [{ externalId: null }, { NOT: { externalId: { startsWith: EXTERNAL_PREFIX } } }],
+      },
+      include: { user: { select: { name: true } } },
+    })
+    if (conflict) {
+      result.conflicts.push({
+        room: roomName,
+        match: label,
+        existing: `${conflict.user.name}${conflict.notes ? ` (${conflict.notes})` : ''}`,
+      })
+    }
+    await prisma.booking.upsert({
+      where: { externalId },
+      update: { roomId, startTime, endTime, notes },
+      create: { externalId, roomId, userId: systemUser.id, startTime, endTime, notes, isBlocked: true },
+    })
+    result.upserted++
+  }
+
+  const cafe = ROOMS.find(r => r.id === CAFE_ROOM_ID)
+
   // 3. Legg inn / oppdater kampene
   for (const m of matches) {
     const room = ROOMS.find(r => r.banedagbokPlace && r.banedagbokPlace === m.placeName?.trim())
     const date = m.matchDate?.slice(0, 10)
     const [startStr, endStr] = (m.detailedTime || m.time || '').split('-')
     const st = parseHm(startStr ?? '')
-    if (!room || !date || !st || !isDayAllowed(room, date)) {
+    if (!room || !date || !st) {
       result.skipped++
       continue
     }
@@ -121,37 +153,24 @@ export async function syncBanedagbok(): Promise<SyncResult> {
     const startTime = new Date(matchStart.getTime() - MINUTES_BEFORE * 60000)
     const endTime = new Date(matchEnd.getTime() + MINUTES_AFTER * 60000)
 
-    const externalId = `${EXTERNAL_PREFIX}${String(m.matchId).trim()}:${room.id}`
-    seen.add(externalId)
-
+    const matchKey = `${EXTERNAL_PREFIX}${String(m.matchId).trim()}`
     const title = m.isReservation
       ? `Reservasjon: ${m.resPurpose ?? ''}`.trim()
       : `${m.homeTeamName ?? '?'} – ${m.awayTeamName ?? '?'}`
     const notes = [title, m.tournamentName?.trim(), `Kamp ${m.detailedTime || m.time}`].filter(Boolean).join(' · ')
+    const label = `${date} ${m.detailedTime || m.time} ${title}`
 
-    const conflict = await prisma.booking.findFirst({
-      where: {
-        roomId: room.id,
-        startTime: { lt: endTime },
-        endTime: { gt: startTime },
-        OR: [{ externalId: null }, { NOT: { externalId: { startsWith: EXTERNAL_PREFIX } } }],
-      },
-      include: { user: { select: { name: true } } },
-    })
-    if (conflict) {
-      result.conflicts.push({
-        room: room.name,
-        match: `${date} ${m.detailedTime || m.time} ${title}`,
-        existing: `${conflict.user.name}${conflict.notes ? ` (${conflict.notes})` : ''}`,
-      })
+    // Hallen sperres bare på dagene den kan bookes
+    if (isDayAllowed(room, date)) {
+      await upsertBlock(room.id, room.name, `${matchKey}:${room.id}`, startTime, endTime, notes, label)
+    } else {
+      result.skipped++
     }
 
-    await prisma.booking.upsert({
-      where: { externalId },
-      update: { roomId: room.id, startTime, endTime, notes },
-      create: { externalId, roomId: room.id, userId: systemUser.id, startTime, endTime, notes, isBlocked: true },
-    })
-    result.upserted++
+    // Kaféen sperres ved alle kamper i hallene
+    if (cafe) {
+      await upsertBlock(cafe.id, cafe.name, `${matchKey}:${cafe.id}`, startTime, endTime, `Kamp i ${room.name}: ${notes}`, `${label} (${room.name})`)
+    }
   }
 
   // 4. Fjern kamper som er flyttet eller strøket (bare fremtidige)
